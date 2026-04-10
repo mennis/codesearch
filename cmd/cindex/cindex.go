@@ -7,6 +7,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -139,11 +140,11 @@ func main() {
 	ix.AddRoots(roots)
 	for _, root := range roots {
 		log.Printf("index %s", root)
-		filepath.Walk(root.String(), func(path string, info os.FileInfo, err error) error {
+		filepath.WalkDir(root.String(), func(path string, d fs.DirEntry, err error) error {
 			if _, elem := filepath.Split(path); elem != "" {
 				// Skip various temporary or "hidden" files or directories.
 				if elem[0] == '.' || elem[0] == '#' || elem[0] == '~' || elem[len(elem)-1] == '~' {
-					if info.IsDir() {
+					if d.IsDir() {
 						return filepath.SkipDir
 					}
 					return nil
@@ -153,7 +154,7 @@ func main() {
 				log.Printf("%s: %s", path, err)
 				return nil
 			}
-			if info != nil && info.Mode()&os.ModeType == 0 {
+			if d.Type().IsRegular() {
 				if err := ix.AddFile(path); err != nil {
 					log.Printf("%s: %s", path, err)
 					return nil

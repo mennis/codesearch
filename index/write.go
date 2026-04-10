@@ -687,7 +687,7 @@ func (b *Buffer) Flush() {
 func (b *Buffer) finish() *os.File {
 	b.Flush()
 	f := b.file
-	f.Seek(0, 0)
+	f.Seek(0, io.SeekStart)
 	return f
 }
 

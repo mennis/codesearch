@@ -5,6 +5,7 @@
 package index
 
 import (
+	"encoding/binary"
 	"os"
 	"slices"
 	"testing"
@@ -91,4 +92,56 @@ func checkPosting(t *testing.T, ix *Index, trig string, l ...int) {
 	if !slices.Equal(l1, l) {
 		t.Errorf("PostingList(%q) = %v, want %v", trig, l1, l)
 	}
+}
+
+// TestMergeSkipsTrigram0 verifies that merging an index that contains a
+// spurious trigram-0 entry (as might be produced by a prior buggy writer)
+// does not panic, and that trigram 0 does not appear in the merged output.
+func TestMergeSkipsTrigram0(t *testing.T) {
+	f1, _ := os.CreateTemp("", "index-test")
+	f2, _ := os.CreateTemp("", "index-test")
+	f3, _ := os.CreateTemp("", "index-test")
+	defer os.Remove(f1.Name())
+	defer os.Remove(f2.Name())
+	defer os.Remove(f3.Name())
+
+	// Build a v1 index that we will patch to inject a trigram-0 entry.
+	writeVersion = 1
+	buildIndex(f1.Name(), mergePaths1, mergeFiles1)
+
+	// Locate the postIndex section via the v1 trailer and overwrite the first
+	// trigram's three bytes with 0x00 0x00 0x00, simulating corruption from an
+	// old buggy writer.  The v1 trailer layout (from the end of the file) is:
+	//   [trailerMagicV1][postIndex u32][nameIndex u32][postData u32]
+	//   [nameData u32][pathData u32]
+	// i.e. postIndex is the uint32 at offset (len - len(magic) - 5*4 + 16).
+	data, err := os.ReadFile(f1.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(data) - len(trailerMagicV1) - 5*4
+	postIndexOff := int(binary.BigEndian.Uint32(data[n+16:]))
+	data[postIndexOff+0] = 0
+	data[postIndexOff+1] = 0
+	data[postIndexOff+2] = 0
+	if err := os.WriteFile(f1.Name(), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a normal v2 index to merge with.
+	writeVersion = 2
+	buildIndex(f2.Name(), mergePaths2, mergeFiles2)
+
+	// Merge must not panic.
+	Merge(f3.Name(), f1.Name(), f2.Name())
+
+	ix := Open(f3.Name())
+
+	// Trigram 0 must not appear in the merged output.
+	if list := ix.PostingList(0); len(list) != 0 {
+		t.Errorf("merged index unexpectedly contains trigram 0: files %v", list)
+	}
+
+	// Spot-check that valid trigrams from the second index survived the merge.
+	checkPosting(t, ix, "wor", 0, 1, 2) // "/a/x", "/a/y", "/b/www"
 }

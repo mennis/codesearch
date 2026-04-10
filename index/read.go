@@ -152,7 +152,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 )
 
@@ -669,10 +668,9 @@ func File() string {
 	if f != "" {
 		return f
 	}
-	var home string
-	home = os.Getenv("HOME")
-	if runtime.GOOS == "windows" && home == "" {
-		home = os.Getenv("USERPROFILE")
+	home, err := os.UserHomeDir()
+	if err != nil {
+		log.Fatal(err)
 	}
-	return filepath.Clean(home + "/.csearchindex")
+	return filepath.Join(home, ".csearchindex")
 }

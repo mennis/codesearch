@@ -197,6 +197,14 @@ func Merge(dst, src1, src2 string) {
 	w.init(ix, postIndexFile)
 	old1, old2 := uint32(0), uint32(0)
 	for {
+		// Trigram 0 is the v2 block sentinel and was never a valid trigram.
+		// Skip it if present in an old index written by a prior buggy version.
+		for r1.trigram == 0 {
+			r1.nextTrigram()
+		}
+		for r2.trigram == 0 {
+			r2.nextTrigram()
+		}
 		if !(r1.trigram > old1 || r2.trigram > old2) {
 			panic("no progress")
 		}
@@ -216,11 +224,10 @@ func Merge(dst, src1, src2 string) {
 			r2.nextTrigram()
 			w.endTrigram()
 		} else {
-			w.trigram(r1.trigram)
 			if r1.trigram == ^uint32(0) {
-				w.endTrigram()
 				break
 			}
+			w.trigram(r1.trigram)
 			r1.nextId()
 			r2.nextId()
 			for r1.fileid != -1 || r2.fileid != -1 {

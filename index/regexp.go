@@ -745,32 +745,6 @@ func (s stringSet) contains(str string) bool {
 	return false
 }
 
-type byPrefix []string
-
-func (x *byPrefix) Len() int           { return len(*x) }
-func (x *byPrefix) Swap(i, j int)      { (*x)[i], (*x)[j] = (*x)[j], (*x)[i] }
-func (x *byPrefix) Less(i, j int) bool { return (*x)[i] < (*x)[j] }
-
-type bySuffix []string
-
-func (x *bySuffix) Len() int      { return len(*x) }
-func (x *bySuffix) Swap(i, j int) { (*x)[i], (*x)[j] = (*x)[j], (*x)[i] }
-func (x *bySuffix) Less(i, j int) bool {
-	s := (*x)[i]
-	t := (*x)[j]
-	for i := 1; i <= len(s) && i <= len(t); i++ {
-		si := s[len(s)-i]
-		ti := t[len(t)-i]
-		if si < ti {
-			return true
-		}
-		if si > ti {
-			return false
-		}
-	}
-	return len(s) < len(t)
-}
-
 // add adds str to the set.
 func (s *stringSet) add(str string) {
 	*s = append(*s, str)
@@ -780,9 +754,19 @@ func (s *stringSet) add(str string) {
 func (s *stringSet) clean(isSuffix bool) {
 	t := *s
 	if isSuffix {
-		sort.Sort((*bySuffix)(s))
+		sort.Slice(t, func(i, j int) bool {
+			si, sj := t[i], t[j]
+			for k := 1; k <= len(si) && k <= len(sj); k++ {
+				a := si[len(si)-k]
+				b := sj[len(sj)-k]
+				if a != b {
+					return a < b
+				}
+			}
+			return len(si) < len(sj)
+		})
 	} else {
-		sort.Sort((*byPrefix)(s))
+		sort.Strings(t)
 	}
 	w := 0
 	for _, str := range t {
