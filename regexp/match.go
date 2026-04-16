@@ -7,6 +7,7 @@ package regexp
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"html"
@@ -351,6 +352,15 @@ func isWordByte(c int) bool {
 		c == '_'
 }
 
+type jsonMatch struct {
+	File   string   `json:"file,omitempty"`
+	Line   int      `json:"line,omitempty"`
+	Text   string   `json:"text,omitempty"`
+	Before []string `json:"before,omitempty"`
+	After  []string `json:"after,omitempty"`
+	Count  int      `json:"count,omitempty"`
+}
+
 // TODO:
 type Grep struct {
 	Regexp *Regexp   // regexp to search for
@@ -364,13 +374,14 @@ type Grep struct {
 	V bool // V flag - print non-matching lines (only for cgrep, not csearch)
 
 	HTML    bool // emit HTML output for csweb
+	JSON    bool // emit JSON (NDJSON) output
 	Match   bool // were any matches found?
 	Matches int  // how many matches were found?
 	Limit   int  // stop after this many matches
 	Limited bool // stopped because of limit
 
-	PreContext  int // number of lines to print after
-	PostContext int // number of lines to print before
+	PreContext  int // number of lines to print before match
+	PostContext int // number of lines to print after match
 
 	buf []byte
 }
@@ -435,7 +446,7 @@ func (g *Grep) Reader(r io.Reader, name string) {
 	}
 	var (
 		buf        = g.buf[:0]
-		needLineno = g.N || g.HTML
+		needLineno = g.N || g.HTML || g.JSON
 		lineno     = 1
 		count      = 0
 		prefix     = ""
@@ -474,9 +485,13 @@ func (g *Grep) Reader(r io.Reader, name string) {
 			}
 			g.Matches++
 			if g.L {
-				if g.HTML {
+				switch {
+				case g.JSON:
+					b, _ := json.Marshal(jsonMatch{File: name})
+					fmt.Fprintf(g.Stdout, "%s\n", b)
+				case g.HTML:
 					fmt.Fprintf(g.Stdout, "<a href=\"show/%s\">%s</a>\n", g.esc(name), g.esc(name))
-				} else {
+				default:
 					fmt.Fprintf(g.Stdout, "%s\n", name)
 				}
 				return
@@ -497,6 +512,22 @@ func (g *Grep) Reader(r io.Reader, name string) {
 			switch {
 			case g.C:
 				count++
+			case g.JSON:
+				jm := jsonMatch{File: name, Line: lineno, Text: string(chomp(line))}
+				if g.PreContext+g.PostContext > 0 {
+					before, match, after := lineContext(g.PreContext, g.PostContext, buf, lineStart, lineEnd)
+					jm.Text = string(match)
+					jm.Before = make([]string, len(before))
+					for i, b := range before {
+						jm.Before[i] = string(b)
+					}
+					jm.After = make([]string, len(after))
+					for i, a := range after {
+						jm.After[i] = string(a)
+					}
+				}
+				b, _ := json.Marshal(jm)
+				fmt.Fprintf(g.Stdout, "%s\n", b)
 			case g.PreContext+g.PostContext > 0:
 				fmt.Fprintf(g.Stdout, "%s%d:\n", prefix, lineno)
 				before, match, after := lineContext(g.PreContext, g.PostContext, buf, lineStart, lineEnd)
@@ -539,9 +570,13 @@ func (g *Grep) Reader(r io.Reader, name string) {
 		}
 	}
 	if g.C && count > 0 {
-		if g.HTML {
+		switch {
+		case g.JSON:
+			b, _ := json.Marshal(jsonMatch{File: name, Count: count})
+			fmt.Fprintf(g.Stdout, "%s\n", b)
+		case g.HTML:
 			fmt.Fprintf(g.Stdout, "<a href=\"show/%s?q=%s\">%s</a>: %d\n", g.esc(name), g.esc(g.Regexp.String()), g.esc(name), count)
-		} else {
+		default:
 			fmt.Fprintf(g.Stdout, "%s: %d\n", name, count)
 		}
 	}

@@ -18,7 +18,7 @@ import (
 	"github.com/google/codesearch/regexp"
 )
 
-var usageMessage = `usage: csearch [-c] [-f fileregexp] [-h] [-i] [-l] [-n] regexp
+var usageMessage = `usage: csearch [-c] [-f fileregexp] [-h] [-i] [-l] [-n] [-A n] [-B n] [-C n] [-json] regexp
 
 Csearch behaves like grep over all indexed files, searching for regexp,
 an RE2 (nearly PCRE) regular expression.
@@ -29,6 +29,16 @@ cannot be abbreviated to -in.
 
 The -f flag restricts the search to files whose names match the RE2 regular
 expression fileregexp.
+
+The -A, -B, and -C flags control context lines printed around each match,
+as in grep: -A prints n lines after, -B prints n lines before, and -C prints
+n lines before and after.
+
+The -json flag emits output as newline-delimited JSON (NDJSON). Each match is
+a JSON object with fields: file, line, text, and optionally before/after for
+context lines. With -l the object has only a file field; with -c it has file
+and count fields. This format is well-suited for consumption by AI agents and
+other tooling.
 
 Csearch relies on the existence of an up-to-date index created ahead of time.
 To build or rebuild the index that csearch uses, run:
@@ -52,6 +62,7 @@ var (
 	fFlag       = flag.String("f", "", "search only files with names matching this regexp")
 	iFlag       = flag.Bool("i", false, "case-insensitive search")
 	htmlFlag    = flag.Bool("html", false, "print HTML output")
+	jsonFlag    = flag.Bool("json", false, "print results as newline-delimited JSON")
 	verboseFlag = flag.Bool("verbose", false, "print extra information")
 	bruteFlag   = flag.Bool("brute", false, "brute force - search all files in index")
 	cpuProfile  = flag.String("cpuprofile", "", "write cpu profile to this file")
@@ -71,6 +82,9 @@ func Main() {
 	flag.Parse()
 	if *htmlFlag {
 		g.HTML = true
+	}
+	if *jsonFlag {
+		g.JSON = true
 	}
 	args := flag.Args()
 
