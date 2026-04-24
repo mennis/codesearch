@@ -140,6 +140,7 @@ func main() {
 	ix.AddRoots(roots)
 	for _, root := range roots {
 		log.Printf("index %s", root)
+		var files []string
 		filepath.WalkDir(root.String(), func(path string, d fs.DirEntry, err error) error {
 			if _, elem := filepath.Split(path); elem != "" {
 				// Skip various temporary or "hidden" files or directories.
@@ -155,13 +156,11 @@ func main() {
 				return nil
 			}
 			if d.Type().IsRegular() {
-				if err := ix.AddFile(path); err != nil {
-					log.Printf("%s: %s", path, err)
-					return nil
-				}
+				files = append(files, path)
 			}
 			return nil
 		})
+		ix.AddFiles(files)
 	}
 	log.Printf("flush index")
 	ix.Flush()

@@ -1,0 +1,17 @@
+# Linux-tree queries that look like common coding-agent probes.
+struct [a-zA-Z_][a-zA-Z0-9_]*
+static int [a-zA-Z_][a-zA-Z0-9_]*\(
+if \(err\)|if \(ret\)
+return -E[A-Z0-9_]+
+goto out|goto err
+#define [A-Z0-9_]+
+EXPORT_SYMBOL|EXPORT_SYMBOL_GPL
+module_(init|exit)|subsys_initcall
+container_of\(
+list_for_each_entry|hlist_for_each_entry
+spin_lock|mutex_lock|raw_spin_lock
+copy_to_user|copy_from_user
+kzalloc|kmalloc|kvzalloc|devm_kzalloc
+pr_err|dev_err|WARN_ON|BUG_ON
+of_device_id|platform_driver|file_operations
+SYSCALL_DEFINE

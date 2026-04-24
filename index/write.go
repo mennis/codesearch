@@ -13,8 +13,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/google/codesearch/sparse"
 )
@@ -62,6 +64,20 @@ type IndexWriter struct {
 
 	inbuf []byte  // input buffer
 	main  *Buffer // main index file
+}
+
+type analyzedFile struct {
+	name     string
+	trigrams []uint32
+	size     int64
+}
+
+type analyzedPathResult struct {
+	seq   int
+	path  string
+	files []analyzedFile
+	logs  []string
+	err   error
 }
 
 const npost = 64 << 20 / 8 // 64 MB worth of post entries
@@ -150,6 +166,74 @@ func (ix *IndexWriter) AddFile(name string) error {
 	return ix.Add(name, f)
 }
 
+// AddFiles adds the named files to the index in the given order.
+// File contents are analyzed in parallel, but index mutations remain serialized
+// so the resulting index matches the input path order.
+func (ix *IndexWriter) AddFiles(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	workers := min(runtime.GOMAXPROCS(0), len(names))
+	if workers < 2 {
+		for _, name := range names {
+			if err := ix.AddFile(name); err != nil {
+				log.Printf("%s: %s", name, err)
+			}
+		}
+		return
+	}
+
+	jobs := make(chan analyzedPathResult)
+	results := make(chan analyzedPathResult, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			trigram := sparse.NewSet(1 << 24)
+			buf := make([]byte, 1<<20)
+			for job := range jobs {
+				job.files, job.logs, job.err = ix.analyzePath(job.path, trigram, buf)
+				results <- job
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	go func() {
+		for seq, name := range names {
+			jobs <- analyzedPathResult{seq: seq, path: name}
+		}
+		close(jobs)
+	}()
+
+	pending := make(map[int]analyzedPathResult, workers)
+	next := 0
+	for result := range results {
+		pending[result.seq] = result
+		for {
+			result, ok := pending[next]
+			if !ok {
+				break
+			}
+			for _, msg := range result.logs {
+				log.Print(msg)
+			}
+			if result.err != nil {
+				log.Printf("%s: %s", result.path, result.err)
+			} else {
+				for _, file := range result.files {
+					ix.addAnalyzedFile(file)
+				}
+			}
+			delete(pending, next)
+			next++
+		}
+	}
+}
+
 // Add adds the file f to the index under the given name.
 // It logs errors using package log.
 func (ix *IndexWriter) Add(name string, f io.Reader) error {
@@ -213,85 +297,159 @@ NoZip:
 }
 
 func (ix *IndexWriter) add(name string, f io.Reader) error {
-	ix.trigram.Reset()
-	var (
-		c       = byte(0)
-		i       = 0
-		buf     = ix.inbuf[:0]
-		tv      = uint32(0)
-		n       = int64(0)
-		linelen = 0
-	)
-	for {
-		tv = (tv << 8) & (1<<24 - 1)
-		if i >= len(buf) {
-			n, err := f.Read(buf[:cap(buf)])
-			if n == 0 {
-				if err != nil {
-					if err == io.EOF {
-						break
-					}
-					return err
-				}
-				return fmt.Errorf("%s: 0-length read", name)
-			}
-			buf = buf[:n]
-			i = 0
-		}
-		c = buf[i]
-		i++
-		tv |= uint32(c)
-		if n++; n >= 3 {
-			ix.trigram.Add(tv)
-		}
-		if c == 0 {
-			if ix.LogSkip {
-				log.Printf("%s: contains NUL, ignoring\n", name)
-			}
-			return nil
-		}
-		if !validUTF8((tv>>8)&0xFF, tv&0xFF) {
-			if ix.LogSkip {
-				log.Printf("%s: invalid UTF-8, ignoring\n", name)
-			}
-			return nil
-		}
-		if n > maxFileLen {
-			if ix.LogSkip {
-				log.Printf("%s: too long, ignoring\n", name)
-			}
-			return nil
-		}
-		if linelen++; linelen > maxLineLen {
-			if ix.LogSkip {
-				log.Printf("%s: very long lines, ignoring\n", name)
-			}
-			return nil
-		}
-		if c == '\n' {
-			linelen = 0
-		}
+	file, logMsg, err := ix.analyzeReader(name, f, ix.trigram, ix.inbuf)
+	if logMsg != "" {
+		log.Print(logMsg)
 	}
-	if ix.trigram.Len() > maxTextTrigrams {
-		if ix.LogSkip {
-			log.Printf("%s: too many trigrams, probably not text, ignoring\n", name)
-		}
-		return nil
+	if err != nil || file.name == "" {
+		return err
 	}
-	ix.totalBytes += n
+	ix.addAnalyzedFile(file)
+	return nil
+}
 
+func (ix *IndexWriter) addAnalyzedFile(file analyzedFile) {
+	ix.totalBytes += file.size
 	if ix.Verbose {
-		log.Printf("%d %d %s\n", n, ix.trigram.Len(), name)
+		log.Printf("%d %d %s", file.size, len(file.trigrams), file.name)
 	}
-
-	fileid := ix.addName(MakePath(name))
-	for _, trigram := range ix.trigram.Dense() {
+	fileid := ix.addName(MakePath(file.name))
+	for _, trigram := range file.trigrams {
 		if len(ix.post) >= cap(ix.post) {
 			ix.flushPost()
 		}
 		ix.post = append(ix.post, makePostEntry(trigram, fileid))
 	}
-	return nil
+}
+
+func (ix *IndexWriter) analyzePath(name string, trigram *sparse.Set, buf []byte) ([]analyzedFile, []string, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	if strings.HasSuffix(name, ".zip") && ix.Zip {
+		info, err := f.Stat()
+		if err == nil && info.Mode().IsRegular() {
+			zr, err := zip.NewReader(f, info.Size())
+			if err != nil {
+				return nil, nil, err
+			}
+			files := slices.Clone(zr.File)
+			slices.SortFunc(files, func(x, y *zip.File) int {
+				for i := 0; i < len(x.Name) && i < len(y.Name); i++ {
+					if x.Name[i] == y.Name[i] {
+						continue
+					}
+					if x.Name[i] == '/' {
+						return -1
+					}
+					if y.Name[i] == '/' {
+						return +1
+					}
+					return cmp.Compare(x.Name[i], y.Name[i])
+				}
+				return cmp.Compare(len(x.Name), len(y.Name))
+			})
+			var out []analyzedFile
+			var logs []string
+			for _, zf := range files {
+				zr, err := zf.Open()
+				if err != nil {
+					logs = append(logs, fmt.Sprintf("%s: %v", name+"\x01"+zf.Name, err))
+					continue
+				}
+				file, logMsg, err := ix.analyzeReader(name+"\x01"+zf.Name, zr, trigram, buf)
+				zr.Close()
+				if err != nil {
+					return nil, logs, err
+				}
+				if logMsg != "" {
+					logs = append(logs, logMsg)
+				}
+				if file.name != "" {
+					out = append(out, file)
+				}
+			}
+			return out, logs, nil
+		}
+	}
+
+	file, logMsg, err := ix.analyzeReader(name, f, trigram, buf)
+	if err != nil {
+		return nil, nil, err
+	}
+	if logMsg != "" {
+		return nil, []string{logMsg}, nil
+	}
+	if file.name == "" {
+		return nil, nil, nil
+	}
+	return []analyzedFile{file}, nil, nil
+}
+
+func (ix *IndexWriter) analyzeReader(name string, f io.Reader, trigram *sparse.Set, readBuf []byte) (analyzedFile, string, error) {
+	trigram.Reset()
+	var (
+		c       byte
+		i       int
+		buf     = readBuf[:0]
+		tv      uint32
+		total   int64
+		linelen int
+	)
+	for {
+		tv = (tv << 8) & (1<<24 - 1)
+		if i >= len(buf) {
+			n, err := f.Read(readBuf[:cap(readBuf)])
+			if n == 0 {
+				if err != nil {
+					if err == io.EOF {
+						break
+					}
+					return analyzedFile{}, "", err
+				}
+				return analyzedFile{}, "", fmt.Errorf("%s: 0-length read", name)
+			}
+			buf = readBuf[:n]
+			i = 0
+		}
+		c = buf[i]
+		i++
+		tv |= uint32(c)
+		total++
+		if total >= 3 {
+			trigram.Add(tv)
+		}
+		if c == 0 {
+			return analyzedFile{}, ix.skipLog(name, "contains NUL, ignoring"), nil
+		}
+		if !validUTF8((tv>>8)&0xFF, tv&0xFF) {
+			return analyzedFile{}, ix.skipLog(name, "invalid UTF-8, ignoring"), nil
+		}
+		if total > maxFileLen {
+			return analyzedFile{}, ix.skipLog(name, "too long, ignoring"), nil
+		}
+		linelen++
+		if linelen > maxLineLen {
+			return analyzedFile{}, ix.skipLog(name, "very long lines, ignoring"), nil
+		}
+		if c == '\n' {
+			linelen = 0
+		}
+	}
+	if trigram.Len() > maxTextTrigrams {
+		return analyzedFile{}, ix.skipLog(name, "too many trigrams, probably not text, ignoring"), nil
+	}
+	return analyzedFile{name: name, trigrams: slices.Clone(trigram.Dense()), size: total}, "", nil
+}
+
+func (ix *IndexWriter) skipLog(name, reason string) string {
+	if !ix.LogSkip {
+		return ""
+	}
+	return fmt.Sprintf("%s: %s", name, reason)
 }
 
 // Flush flushes the index entry to the target file.
