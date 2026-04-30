@@ -14,13 +14,18 @@ import (
 	"github.com/google/codesearch/regexp"
 )
 
-var usageMessage = `usage: cgrep [-c] [-h] [-i] [-l] [-n] [-v] regexp [file...]
+var usageMessage = `usage: cgrep [-c] [-h] [-i] [-l] [-n] [-v] [-json] regexp [file...]
 
 Cgrep behaves like grep, searching for regexp, an RE2 (nearly PCRE) regular expression.
 
 The -c, -h, -i, -l, -n, and -v flags are as in grep, although note that as per Go's
 flag parsing convention, they cannot be combined: the option pair -i -n
 cannot be abbreviated to -in.
+
+The -json flag emits output as newline-delimited JSON (NDJSON). Each match is
+a JSON object with fields: file, line, text, and optionally before/after for
+context lines. With -l the object has only a file field; with -c it has file
+and count fields.
 `
 
 func usage() {
@@ -30,6 +35,7 @@ func usage() {
 
 var (
 	iflag      = flag.Bool("i", false, "case-insensitive match")
+	jsonFlag   = flag.Bool("json", false, "print results as newline-delimited JSON")
 	cpuProfile = flag.String("cpuprofile", "", "write cpu profile to this file")
 )
 
@@ -42,6 +48,9 @@ func main() {
 	g.Stderr = os.Stderr
 	flag.Usage = usage
 	flag.Parse()
+	if *jsonFlag {
+		g.JSON = true
+	}
 	args := flag.Args()
 	if len(args) == 0 {
 		flag.Usage()

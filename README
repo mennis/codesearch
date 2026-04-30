@@ -9,6 +9,9 @@ To install:
 
 	go install github.com/google/codesearch/cmd/...@latest
 
+For wiring csearch/cgrep into AI coding agents (Claude Code, Cursor,
+Copilot, Aider, etc.) so they prefer the index over grep, see AI_AGENTS.md.
+
 Russ Cox
 rsc@swtch.com
 June 2015
