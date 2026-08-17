@@ -84,9 +84,31 @@ Other subcommands:
     csearch-project path      print the index file this repository uses
     csearch-project refresh   re-index now, unconditionally
     csearch-project prune     drop roots that no longer exist
+    csearch-project shared    run a command against the machine-wide index
 
 `prune` rebuilds the index over the surviving roots only; it asks first, and
 requires `-y` when not run from a terminal.
+
+### Searching outside the repository
+
+Scoping `CSEARCHINDEX` to one repository is the point — it is what makes a
+refresh cost milliseconds — but it also means `csearch` no longer reaches your
+other projects. When you want the machine-wide sweep, ask for it explicitly:
+
+    $ csearch-project shared csearch 'func Dial'
+    $ csearch-project shared cgrep -i todo
+
+That runs the given command with `CSEARCHINDEX` pointed at the machine-wide
+index (`~/.csearchindex`, or `$CSEARCH_SHARED_INDEX`) and leaves the
+per-repository one alone. With no command it just prints the path, so
+`CSEARCHINDEX=$(csearch-project shared)` works in a script.
+
+Two caveats. Nothing refreshes the machine-wide index — a refresh there costs
+seconds to minutes, which is not something a search should trigger — so its
+answers are as of the last explicit `cindex` run, and your recent edits will be
+missing. And because the escape hatch runs `csearch` as an argument rather than
+as the command, the `PreToolUse` hook correctly ignores it; a shared search
+never re-indexes anything.
 
 ### Other agents
 
@@ -113,6 +135,8 @@ This codebase is indexed with codesearch. Prefer these tools over grep/find for 
 - **`csweb`** — web UI for browsing search results, served at `localhost:2473`
 
 The index refreshes itself: a hook re-indexes this repository before any `csearch`/`cgrep` run that follows an edit. You do not need to run `cindex` by hand, and you should not run it after each edit — a refresh costs the same whether one file changed or a thousand.
+
+Searches are scoped to this repository. To search every indexed repository on the machine, run `csearch-project shared csearch <pattern>` (or `... cgrep ...`); note that the machine-wide index is not auto-refreshed, so it will not reflect recent edits.
 ```
 
 You may also want to pre-allow the commands in `.claude/settings.json` so the

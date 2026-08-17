@@ -29,11 +29,19 @@ usage: $prog command [dir]
 	init [dir]		build the index and print the settings snippet
 	refresh [dir]		re-index the repository now
 	prune [-y]		drop roots that no longer exist from the index
+	shared [command...]	run command against the machine-wide index
 	hook-post [dir]		mark the repository dirty (PostToolUse hook)
 	hook-pre [dir]		refresh if dirty and a search is next (PreToolUse hook)
 
 dir defaults to \$CLAUDE_PROJECT_DIR, then the enclosing git work tree, then \$PWD.
 The hook commands read the hook payload on stdin.
+
+Setting CSEARCHINDEX scopes searches to one repository. To search everything on
+the machine from inside such a repository:
+
+	$prog shared csearch SomePattern
+
+With no command, "$prog shared" prints the machine-wide index path.
 EOF
 	exit 2
 }
@@ -78,6 +86,12 @@ dirtyfile() {
 	echo "$(cachedir)/$(slug "$1").dirty"
 }
 
+# sharedindex is the machine-wide index -- the one cindex uses when CSEARCHINDEX
+# is unset. It is the escape hatch from per-repository scoping, not a default.
+sharedindex() {
+	echo "${CSEARCH_SHARED_INDEX:-$HOME/.csearchindex}"
+}
+
 refresh() {
 	local dir=$1 quiet=$2 idx
 	idx=$(idxfile "$dir")
@@ -112,6 +126,24 @@ EOF
 
 cmd_refresh() {
 	refresh "$1" loud || exit 1
+}
+
+# cmd_shared runs a command against the machine-wide index rather than this
+# repository's. Nothing refreshes that index here: it spans the whole machine,
+# so a refresh costs seconds to minutes and is not something a search should
+# trigger. Treat its answers as of the last explicit `cindex` run.
+cmd_shared() {
+	local idx
+	idx=$(sharedindex)
+	if [ $# -eq 0 ]; then
+		echo "$idx"
+		return
+	fi
+	if [ ! -f "$idx" ]; then
+		echo "$prog: no machine-wide index at $idx" >&2
+		exit 1
+	fi
+	CSEARCHINDEX=$idx exec "$@"
 }
 
 cmd_prune() {
@@ -209,6 +241,10 @@ path) cmd_path "$(projectdir "${2:-}")" ;;
 init) cmd_init "$(projectdir "${2:-}")" ;;
 refresh) cmd_refresh "$(projectdir "${2:-}")" ;;
 prune) cmd_prune "${2:-}" ;;
+shared)
+	shift
+	cmd_shared "$@"
+	;;
 hook-post) cmd_hook_post "$(projectdir "${2:-}")" ;;
 hook-pre) cmd_hook_pre "$(projectdir "${2:-}")" ;;
 *) usage ;;
