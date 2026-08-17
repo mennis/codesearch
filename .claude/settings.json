@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(csearch:*)",
+      "Bash(cgrep:*)",
+      "Bash(cindex:*)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/contrib/claude-code/csearch-project\" hook-post 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/contrib/claude-code/csearch-project\" hook-pre 2>/dev/null || true",
+            "timeout": 300,
+            "statusMessage": "Refreshing codesearch index"
+          }
+        ]
+      }
+    ]
+  }
+}

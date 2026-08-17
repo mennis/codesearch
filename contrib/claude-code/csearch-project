@@ -1,0 +1,215 @@
+#!/bin/bash
+
+# csearch-project keeps a per-repository codesearch index fresh for AI coding
+# agents. See AI_AGENTS.md for how to wire it into Claude Code hooks.
+#
+# Refreshing costs time proportional to the size of the whole index, not to the
+# number of files that changed: cindex rebuilds the named roots and then merges
+# the result with the entire master index. Re-indexing one file and re-indexing
+# a thousand cost the same. Two consequences shape this script:
+#
+#	Keep one index per repository. Against a 92MB index a refresh takes
+#	about 2s; against a 1.1GB index of everything on the machine, 31s.
+#
+#	Refresh once per batch of edits, not once per edit. hook-post only
+#	records that something changed; hook-pre pays for the refresh, and
+#	only when a search is about to run.
+#
+# Re-indexing a whole root, rather than the individual files that changed, is
+# deliberate: cindex adds any path outside the existing roots as a new root, so
+# per-file refreshes would grow the root list without bound.
+
+prog=$(basename "$0")
+
+usage() {
+	cat >&2 <<EOF
+usage: $prog command [dir]
+
+	path [dir]		print the index file this repository uses
+	init [dir]		build the index and print the settings snippet
+	refresh [dir]		re-index the repository now
+	prune [-y]		drop roots that no longer exist from the index
+	hook-post [dir]		mark the repository dirty (PostToolUse hook)
+	hook-pre [dir]		refresh if dirty and a search is next (PreToolUse hook)
+
+dir defaults to \$CLAUDE_PROJECT_DIR, then the enclosing git work tree, then \$PWD.
+The hook commands read the hook payload on stdin.
+EOF
+	exit 2
+}
+
+# projectdir resolves the repository this invocation is about.
+projectdir() {
+	local d=$1
+	if [ -z "$d" ]; then
+		d=${CLAUDE_PROJECT_DIR:-}
+	fi
+	if [ -z "$d" ]; then
+		d=$(git rev-parse --show-toplevel 2>/dev/null)
+	fi
+	if [ -z "$d" ]; then
+		d=$PWD
+	fi
+	(cd "$d" 2>/dev/null && pwd)
+}
+
+cachedir() {
+	echo "${XDG_CACHE_HOME:-$HOME/.cache}/csearch"
+}
+
+# slug names the cache entry for a repository: the basename for legibility plus
+# a checksum of the full path so two repositories called "codesearch" differ.
+slug() {
+	local dir=$1
+	echo "$(basename "$dir")-$(printf '%s' "$dir" | cksum | cut -d' ' -f1)"
+}
+
+# idxfile is the index csearch will read. An explicit CSEARCHINDEX wins, so a
+# refresh always updates the same file the agent's searches consult.
+idxfile() {
+	if [ -n "${CSEARCHINDEX:-}" ]; then
+		echo "$CSEARCHINDEX"
+	else
+		echo "$(cachedir)/$(slug "$1").idx"
+	fi
+}
+
+dirtyfile() {
+	echo "$(cachedir)/$(slug "$1").dirty"
+}
+
+refresh() {
+	local dir=$1 quiet=$2 idx
+	idx=$(idxfile "$dir")
+	mkdir -p "$(dirname "$idx")" || return 1
+	if [ "$quiet" = quiet ]; then
+		CSEARCHINDEX=$idx cindex "$dir" >/dev/null 2>&1
+	else
+		CSEARCHINDEX=$idx cindex "$dir"
+	fi || return 1
+	rm -f "$(dirtyfile "$dir")"
+}
+
+cmd_path() {
+	idxfile "$1"
+}
+
+cmd_init() {
+	local dir=$1 idx
+	idx=$(idxfile "$dir")
+	echo "indexing $dir into $idx" >&2
+	refresh "$dir" loud || exit 1
+	cat <<EOF
+
+Add to $dir/.claude/settings.local.json so this repository's searches and
+refreshes use its own index instead of the shared one:
+
+  {
+    "env": { "CSEARCHINDEX": "$idx" }
+  }
+EOF
+}
+
+cmd_refresh() {
+	refresh "$1" loud || exit 1
+}
+
+cmd_prune() {
+	local yes=$1 dir idx live dead nlive ndead
+	dir=$(projectdir "")
+	idx=$(idxfile "$dir")
+	if [ ! -f "$idx" ]; then
+		echo "$prog: no index at $idx" >&2
+		exit 1
+	fi
+
+	live=""
+	dead=""
+	while IFS= read -r p; do
+		if [ -e "$p" ]; then
+			live=$live$p$'\n'
+		else
+			dead=$dead$p$'\n'
+		fi
+	done < <(CSEARCHINDEX=$idx cindex -list)
+
+	ndead=$(printf '%s' "$dead" | grep -c . )
+	nlive=$(printf '%s' "$live" | grep -c . )
+	if [ "$ndead" -eq 0 ]; then
+		echo "all $nlive roots exist; nothing to prune"
+		return
+	fi
+	echo "$idx: dropping $ndead root(s) that no longer exist:"
+	printf '%s' "$dead" | sed 's/^/	/'
+	if [ "$nlive" -eq 0 ]; then
+		echo "$prog: refusing to prune: no surviving roots" >&2
+		exit 1
+	fi
+	echo "rebuilding over $nlive surviving root(s); every file is re-read"
+	if [ "$yes" != -y ]; then
+		if [ ! -t 0 ]; then
+			echo "$prog: not a terminal; re-run with -y to confirm" >&2
+			exit 1
+		fi
+		read -r -p "proceed? [y/N] " ans
+		case $ans in
+		y | Y) ;;
+		*)
+			echo "aborted" >&2
+			exit 1
+			;;
+		esac
+	fi
+
+	# Build beside the old index and move it into place, so an interrupted
+	# rebuild leaves the existing index intact -- cindex -reset would have
+	# deleted it up front.
+	local old=$IFS
+	IFS=$'\n'
+	# shellcheck disable=SC2086
+	set -- $live
+	IFS=$old
+	rm -f "$idx.new"
+	if ! CSEARCHINDEX=$idx.new cindex -reset "$@"; then
+		rm -f "$idx.new"
+		echo "$prog: rebuild failed; $idx left unchanged" >&2
+		exit 1
+	fi
+	mv "$idx.new" "$idx"
+}
+
+# cmd_hook_post records that the repository changed. It must stay cheap: it runs
+# after every edit. The actual re-index happens in cmd_hook_pre.
+cmd_hook_post() {
+	local dir=$1 file
+	file=$(jq -r '.tool_input.file_path // empty' 2>/dev/null)
+	case $file in
+	"$dir"/*) ;;
+	*) return 0 ;; # edit outside this repository; nothing to refresh
+	esac
+	mkdir -p "$(cachedir)" && touch "$(dirtyfile "$dir")"
+}
+
+# cmd_hook_pre refreshes the index when a search is about to run and something
+# has changed since the last refresh. Everything else passes through untouched.
+cmd_hook_pre() {
+	local dir=$1 cmd
+	[ -f "$(dirtyfile "$dir")" ] || return 0
+	cmd=$(jq -r '.tool_input.command // empty' 2>/dev/null)
+	# Match csearch/cgrep only where a command name can start, so that a
+	# command merely naming the index directory does not force a refresh.
+	printf '%s' "$cmd" |
+		grep -qE '(^|[;&|(]|&&|\|\|)[[:space:]]*(csearch|cgrep)([[:space:]]|$)' ||
+		return 0
+	refresh "$dir" quiet
+}
+
+case ${1:-} in
+path) cmd_path "$(projectdir "${2:-}")" ;;
+init) cmd_init "$(projectdir "${2:-}")" ;;
+refresh) cmd_refresh "$(projectdir "${2:-}")" ;;
+prune) cmd_prune "${2:-}" ;;
+hook-post) cmd_hook_post "$(projectdir "${2:-}")" ;;
+hook-pre) cmd_hook_pre "$(projectdir "${2:-}")" ;;
+*) usage ;;
+esac

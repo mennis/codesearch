@@ -9,7 +9,89 @@ The `-json` flag (NDJSON output) on both tools is specifically intended for
 agent consumption — one JSON object per line, easy to parse with `jq -c`.
 
 Before adopting any of the snippets, run `cindex <repo-root>` once to build
-the initial index. The agents will keep it fresh from there.
+the initial index, then read the next section — an agent that edits code will
+outrun its index within seconds, and nothing refreshes it automatically.
+
+---
+
+## Keeping the index fresh
+
+An agent changes a batch of files and then searches. If the index has not been
+refreshed in between, the search answers from the old contents: new code is
+missing, deleted code is still there. The fix has to account for what a refresh
+actually costs.
+
+`cindex` has no per-file change tracking. Every run walks the named roots,
+re-reads every file under them, and merges the result with the *entire* master
+index. The merge dominates, so the cost tracks the size of the index rather
+than the number of files that changed. Measured on an M2 Max:
+
+| master index | re-index 1 file | re-index 685 files | full walk (93k files) |
+|---|---|---|---|
+| 186 KB (one repo) | 0.06 s | — | 0.06 s |
+| 92 MB (Linux tree) | 2.4 s | 2.6 s | 10 s |
+| 1.1 GB (whole machine) | 31 s | — | minutes |
+
+Two rules follow.
+
+**Give each repository its own index.** A single machine-wide index makes every
+refresh cost seconds to minutes, and unrelated projects pay for each other's
+size. Point `CSEARCHINDEX` at a per-repository file and the same refresh costs
+milliseconds.
+
+**Refresh once per batch of edits, not once per edit.** Re-indexing one file
+costs the same as re-indexing the whole repository, so per-edit refreshes buy
+nothing and multiply the cost. Refresh lazily — when a search is about to run
+and something has changed since the last refresh.
+
+Refreshing a *subtree* is safe and precise: `cindex <path>` on a path already
+under an indexed root updates changed files, drops deleted ones, and does not
+add a new root. But `cindex <path>` on a path *outside* every existing root
+adds it as a permanent root. That is how throwaway worktrees accumulate:
+
+    $ cindex -list
+    /Users/me/src
+    /tmp/pr-1234-review        <- deleted weeks ago, still indexed
+    /tmp/pr-1235-review        <- likewise
+
+Re-indexing whole roots rather than individual files avoids this entirely.
+
+### Claude Code: automatic refresh
+
+`contrib/claude-code/csearch-project` implements the lazy-refresh scheme, and
+`.claude/settings.json` in this repository wires it up:
+
+- a `PostToolUse` hook on `Edit|Write|MultiEdit|NotebookEdit` records that the
+  repository changed — a single `touch`, no indexing;
+- a `PreToolUse` hook on `Bash` re-indexes the repository, but only when the
+  command about to run is a `csearch`/`cgrep` invocation *and* something has
+  changed since the last refresh.
+
+Sessions that never search pay nothing; a batch of fifty edits followed by one
+search pays for exactly one refresh.
+
+To set this up in another repository:
+
+    $ contrib/claude-code/csearch-project init /path/to/repo
+
+That builds the per-repository index under `$XDG_CACHE_HOME/csearch` (default
+`~/.cache/csearch`) and prints the `CSEARCHINDEX` snippet to add to that
+repository's `.claude/settings.local.json`. Copy `contrib/claude-code` and the
+`hooks` block from `.claude/settings.json` alongside it.
+
+Other subcommands:
+
+    csearch-project path      print the index file this repository uses
+    csearch-project refresh   re-index now, unconditionally
+    csearch-project prune     drop roots that no longer exist
+
+`prune` rebuilds the index over the surviving roots only; it asks first, and
+requires `-y` when not run from a terminal.
+
+### Other agents
+
+Without hooks, the equivalent instruction is to refresh after a batch of edits
+and before searching — not after each edit. The snippets below say so.
 
 ---
 
@@ -30,9 +112,7 @@ This codebase is indexed with codesearch. Prefer these tools over grep/find for 
 - **`cindex [path]`** — re-index files; `-zip` to index zip file contents, `-list` to show indexed paths, `-reset` to discard and rebuild
 - **`csweb`** — web UI for browsing search results, served at `localhost:2473`
 
-Only fall back to `grep` or `find` if the index might be stale for very recently modified files.
-
-Keep the index fresh: run `cindex .` when starting work on a new area.
+The index refreshes itself: a hook re-indexes this repository before any `csearch`/`cgrep` run that follows an edit. You do not need to run `cindex` by hand, and you should not run it after each edit — a refresh costs the same whether one file changed or a thousand.
 ```
 
 You may also want to pre-allow the commands in `.claude/settings.json` so the
@@ -67,7 +147,9 @@ This codebase is indexed with codesearch. Prefer these tools over grep/find:
   `-l` files only, `-c` count, `-json` NDJSON output (preferred for tool parsing).
 - `cgrep <pattern> [file...]` — grep replacement; supports `-i`, `-A`/`-B`/`-C`,
   `-json`. Use when you already know the file(s).
-- `cindex .` — refresh the index when working in a new area.
+- `cindex <repo-root>` — refresh the index. Run it after a batch of edits and
+  before searching, not after each edit: a refresh costs the same whether one
+  file changed or a thousand.
 
 `-json` emits one JSON object per match with `file`, `line`, `text`, and
 optional `before`/`after`. With `-l`: only `file`. With `-c`: `file` and `count`.
@@ -96,7 +178,9 @@ This repo is indexed with codesearch. Use these instead of `grep`/`find`:
   lines), `-l` (files only), `-c` (counts), `-json` (NDJSON: one JSON object
   per line with `file`, `line`, `text`, optional `before`/`after`).
 - `cgrep <regexp> [file...]` for grep-style search of specific files.
-- `cindex .` to refresh the index in a directory.
+- `cindex <repo-root>` to refresh the index. Run it after a batch of edits and
+  before searching, not after each edit — a refresh costs the same whether one
+  file changed or a thousand.
 
 Prefer `-json` when piping search output into other tools. Fall back to
 `grep`/`find` only when the index may not yet contain very recent edits.
@@ -115,8 +199,9 @@ like:
 Use `csearch <regexp>` instead of `grep` for repo-wide search — it's index-backed
 and much faster. Use `cgrep <regexp> [file...]` instead of `grep` for specific
 files. Both support `-json` for newline-delimited JSON output (`file`, `line`,
-`text`, plus `before`/`after` with context flags). Run `cindex .` to refresh
-the index.
+`text`, plus `before`/`after` with context flags). Run `cindex <repo-root>` to
+refresh the index after a batch of edits and before searching — not after each
+edit, since a refresh costs the same whether one file changed or a thousand.
 ```
 
 Then point Aider at it: `aider --read CONVENTIONS.md`, or add to `.aider.conf.yml`:
@@ -140,7 +225,9 @@ Prefer `csearch` over `grep` for whole-repo search and `cgrep` over `grep` for
 specific files. Both support `-json` (NDJSON) output suitable for tool parsing:
 each line is `{"file":...,"line":...,"text":...}` with optional `before`/`after`
 arrays when `-A`/`-B`/`-C` are passed. With `-l` only `file`; with `-c` only
-`file` and `count`. Run `cindex .` to refresh the index for a new area.
+`file` and `count`. Run `cindex <repo-root>` to refresh the index after a batch
+of edits and before searching — not after each edit, since a refresh costs the
+same whether one file changed or a thousand.
 ```
 
 ---
