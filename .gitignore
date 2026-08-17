@@ -1,0 +1,11 @@
+# Binaries built from cmd/... into the repo root. Anchored to the root so
+# they do not also match the cmd/<name> source directories.
+/cgrep
+/cindex
+/csearch
+/csweb
+/searchbench
+
+.DS_Store
+/.idea/
+/.claude/settings.local.json
