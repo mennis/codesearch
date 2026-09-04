@@ -15,6 +15,20 @@ import (
 	"time"
 )
 
+// TestMain redirects the cache directory, which is where refresh failures and
+// skipped refreshes are logged.  Without this the tests append to the
+// developer's own ~/.cache/csearch/log.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "csearch-project-test")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XDG_CACHE_HOME", dir)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func TestIsSearch(t *testing.T) {
 	// The cases that the earlier shell matcher got wrong are marked.
 	tests := []struct {
