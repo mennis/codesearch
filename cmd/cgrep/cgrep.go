@@ -22,10 +22,17 @@ The -c, -h, -i, -l, -n, and -v flags are as in grep, although note that as per G
 flag parsing convention, they cannot be combined: the option pair -i -n
 cannot be abbreviated to -in.
 
-The -json flag emits output as newline-delimited JSON (NDJSON). Each match is
-a JSON object with fields: file, line, text, and optionally before/after for
-context lines. With -l the object has only a file field; with -c it has file
-and count fields.
+The -json flag emits output as newline-delimited JSON (NDJSON), one record per
+line.  A match record always carries file, line and text, so an empty matched
+line reads "text":"" rather than dropping the field; with -A, -B or -C it also
+carries before and after, both always present and possibly empty.  With -l each
+record has only file; with -c, file and count.  The file field is always
+present, including under -h.
+
+Note that regexp is an RE2 pattern matched with Go's regexp semantics, which
+differ from grep in one visible way: in multi-line mode $ also matches at the
+end of the text, so a pattern like ^$ reports one more line than grep does for
+a file ending in a newline.
 `
 
 func usage() {

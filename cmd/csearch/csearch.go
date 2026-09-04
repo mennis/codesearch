@@ -37,11 +37,19 @@ The -A, -B, and -C flags control context lines printed around each match,
 as in grep: -A prints n lines after, -B prints n lines before, and -C prints
 n lines before and after.
 
-The -json flag emits output as newline-delimited JSON (NDJSON). Each match is
-a JSON object with fields: file, line, text, and optionally before/after for
-context lines. With -l the object has only a file field; with -c it has file
-and count fields. This format is well-suited for consumption by AI agents and
-other tooling.
+The -json flag emits output as newline-delimited JSON (NDJSON), one record per
+line.  A match record always carries file, line and text, so an empty matched
+line reads "text":"" rather than dropping the field; with -A, -B or -C it also
+carries before and after, both always present and possibly empty.  With -l each
+record has only file; with -c, file and count.  The file field is always
+present, including under -h.  This format is well-suited for consumption by AI
+agents and other tooling.
+
+Csearch reports only what the index contains.  Cindex skips paths whose name
+begins with a dot, files containing NUL or invalid UTF-8, files with a line
+longer than 2000 bytes, and files with more than 20000 distinct trigrams, so a
+search will not find matches in .github, generated or minified sources, or
+binary files.
 
 Csearch relies on the existence of an up-to-date index created ahead of time.
 To build or rebuild the index that csearch uses, run:

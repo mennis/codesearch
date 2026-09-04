@@ -3,7 +3,8 @@
     "allow": [
       "Bash(csearch:*)",
       "Bash(cgrep:*)",
-      "Bash(cindex:*)"
+      "Bash(cindex:*)",
+      "Bash(csearch-project:*)"
     ]
   },
   "hooks": {
@@ -13,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR/contrib/claude-code/csearch-project\" hook-post 2>/dev/null || true",
+            "command": "command -v csearch-project >/dev/null && csearch-project hook-post || true",
             "timeout": 10
           }
         ]
@@ -25,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR/contrib/claude-code/csearch-project\" hook-pre 2>/dev/null || true",
+            "command": "command -v csearch-project >/dev/null && csearch-project hook-pre || true",
             "timeout": 300,
             "statusMessage": "Refreshing codesearch index"
           }

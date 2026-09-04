@@ -5,6 +5,7 @@
 package regexp
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
@@ -352,13 +353,55 @@ func isWordByte(c int) bool {
 		c == '_'
 }
 
-type jsonMatch struct {
-	File   string   `json:"file,omitempty"`
-	Line   int      `json:"line,omitempty"`
-	Text   string   `json:"text,omitempty"`
-	Before []string `json:"before,omitempty"`
-	After  []string `json:"after,omitempty"`
-	Count  int      `json:"count,omitempty"`
+// The -json output uses one record shape per mode, so that a consumer can rely
+// on a field being there.  A single struct with omitempty on every field could
+// not: a match on an empty line dropped "text" entirely, which is
+// indistinguishable from a match record that never carries text, and a caller
+// reading .text got null for a line that really is empty.
+type (
+	// jsonMatch is the default record: one per matching line.  Before and
+	// After are pointers so that a requested context with no lines to show
+	// marshals as [] rather than vanishing.
+	jsonMatch struct {
+		File   string    `json:"file"`
+		Line   int       `json:"line"`
+		Text   string    `json:"text"`
+		Before *[]string `json:"before,omitempty"`
+		After  *[]string `json:"after,omitempty"`
+	}
+
+	// jsonFile is the -l record: the file matched, nothing more.
+	jsonFile struct {
+		File string `json:"file"`
+	}
+
+	// jsonCount is the -c record.
+	jsonCount struct {
+		File  string `json:"file"`
+		Count int    `json:"count"`
+	}
+)
+
+// printJSON writes one NDJSON record.  A marshalling failure is reported
+// rather than silently emitting a blank line, which would corrupt the stream
+// for every downstream reader.
+func (g *Grep) printJSON(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		fmt.Fprintf(g.Stderr, "cannot encode match: %v\n", err)
+		return
+	}
+	fmt.Fprintf(g.Stdout, "%s\n", b)
+}
+
+// strs converts context lines for JSON.  It returns a non-nil empty slice for
+// no lines, so that "before": [] is emitted instead of nothing.
+func strs(lines [][]byte) *[]string {
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = string(l)
+	}
+	return &out
 }
 
 // TODO:
@@ -441,6 +484,10 @@ func countNL(b []byte) int {
 }
 
 func (g *Grep) Reader(r io.Reader, name string) {
+	if g.V {
+		g.readerInvert(r, name)
+		return
+	}
 	if g.buf == nil {
 		g.buf = make([]byte, 1<<20)
 	}
@@ -487,8 +534,7 @@ func (g *Grep) Reader(r io.Reader, name string) {
 			if g.L {
 				switch {
 				case g.JSON:
-					b, _ := json.Marshal(jsonMatch{File: name})
-					fmt.Fprintf(g.Stdout, "%s\n", b)
+					g.printJSON(jsonFile{File: name})
 				case g.HTML:
 					fmt.Fprintf(g.Stdout, "<a href=\"show/%s\">%s</a>\n", g.esc(name), g.esc(name))
 				default:
@@ -517,17 +563,10 @@ func (g *Grep) Reader(r io.Reader, name string) {
 				if g.PreContext+g.PostContext > 0 {
 					before, match, after := lineContext(g.PreContext, g.PostContext, buf, lineStart, lineEnd)
 					jm.Text = string(match)
-					jm.Before = make([]string, len(before))
-					for i, b := range before {
-						jm.Before[i] = string(b)
-					}
-					jm.After = make([]string, len(after))
-					for i, a := range after {
-						jm.After[i] = string(a)
-					}
+					jm.Before = strs(before)
+					jm.After = strs(after)
 				}
-				b, _ := json.Marshal(jm)
-				fmt.Fprintf(g.Stdout, "%s\n", b)
+				g.printJSON(jm)
 			case g.PreContext+g.PostContext > 0:
 				fmt.Fprintf(g.Stdout, "%s%d:\n", prefix, lineno)
 				before, match, after := lineContext(g.PreContext, g.PostContext, buf, lineStart, lineEnd)
@@ -572,10 +611,144 @@ func (g *Grep) Reader(r io.Reader, name string) {
 	if g.C && count > 0 {
 		switch {
 		case g.JSON:
-			b, _ := json.Marshal(jsonMatch{File: name, Count: count})
-			fmt.Fprintf(g.Stdout, "%s\n", b)
+			g.printJSON(jsonCount{File: name, Count: count})
 		case g.HTML:
 			fmt.Fprintf(g.Stdout, "<a href=\"show/%s?q=%s\">%s</a>: %d\n", g.esc(name), g.esc(g.Regexp.String()), g.esc(name), count)
+		default:
+			fmt.Fprintf(g.Stdout, "%s: %d\n", name, count)
+		}
+	}
+}
+
+// ctxLine is one line held in readerInvert's sliding window.
+type ctxLine struct {
+	no   int
+	text []byte
+	sel  bool // selected: this line did not match
+}
+
+// readerInvert implements the -v flag: report the lines that do NOT match.
+//
+// It scans a line at a time instead of searching for match positions, because
+// knowing where the matches are says nothing about where the non-matching
+// lines start and end.  That costs one regexp call per line, but -v is a
+// cgrep-only flag -- an indexed search never takes this path -- and it keeps
+// the fast path in Reader untouched.
+//
+// Memory tracks the longest line plus PreContext+PostContext+1 lines of
+// window, rather than the fixed buffer Reader uses.  For the named files cgrep
+// is pointed at that is the right trade; it would not be for a whole tree.
+func (g *Grep) readerInvert(r io.Reader, name string) {
+	br := bufio.NewReader(r)
+	prefix := ""
+	if !g.H {
+		prefix = name + ":"
+	}
+
+	var (
+		window []ctxLine
+		lineno int
+		count  int
+		width  = g.PreContext + g.PostContext + 1
+	)
+
+	// report emits the line at window[i], with whatever context the window
+	// holds.  It reports whether scanning should continue.
+	report := func(i int) bool {
+		if g.Limit > 0 && g.Matches >= g.Limit {
+			g.Limited = true
+			return false
+		}
+		g.Match = true
+		g.Matches++
+		line := window[i]
+		if g.L {
+			switch {
+			case g.JSON:
+				g.printJSON(jsonFile{File: name})
+			default:
+				fmt.Fprintf(g.Stdout, "%s\n", name)
+			}
+			return false
+		}
+		if g.C {
+			count++
+			return true
+		}
+		lo := max(0, i-g.PreContext)
+		before := make([][]byte, 0, i-lo)
+		for _, c := range window[lo:i] {
+			before = append(before, c.text)
+		}
+		hi := min(len(window), i+1+g.PostContext)
+		after := make([][]byte, 0, hi-i-1)
+		for _, c := range window[i+1 : hi] {
+			after = append(after, c.text)
+		}
+		switch {
+		case g.JSON:
+			jm := jsonMatch{File: name, Line: line.no, Text: string(line.text)}
+			if g.PreContext+g.PostContext > 0 {
+				jm.Before = strs(before)
+				jm.After = strs(after)
+			}
+			g.printJSON(jm)
+		case g.PreContext+g.PostContext > 0:
+			fmt.Fprintf(g.Stdout, "%s%d:\n", prefix, line.no)
+			for _, b := range before {
+				fmt.Fprintf(g.Stdout, "\t\t%s\n", b)
+			}
+			fmt.Fprintf(g.Stdout, "\t>>\t%s\n", line.text)
+			for _, a := range after {
+				fmt.Fprintf(g.Stdout, "\t\t%s\n", a)
+			}
+		case g.N:
+			fmt.Fprintf(g.Stdout, "%s%d:%s\n", prefix, line.no, line.text)
+		default:
+			fmt.Fprintf(g.Stdout, "%s%s\n", prefix, line.text)
+		}
+		return true
+	}
+
+	for {
+		text, err := br.ReadString('\n')
+		if text == "" && err != nil {
+			break
+		}
+		lineno++
+		line := []byte(strings.TrimSuffix(text, "\n"))
+		// Match against the line alone, so that ^ and $ anchor to it.
+		// This makes -v line-oriented, as in grep: a pattern that spans
+		// a newline selects nothing rather than swallowing both lines.
+		sel := g.Regexp.Match(line, true, true) < 0
+		window = append(window, ctxLine{no: lineno, text: line, sel: sel})
+		if len(window) > width {
+			window = window[1:]
+		}
+		// A line can only be reported once the following PostContext
+		// lines have been read.
+		if i := len(window) - 1 - g.PostContext; i >= 0 && window[i].sel {
+			if !report(i) {
+				return
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	// Flush the tail, whose after-context is whatever the file had left.
+	for i := max(0, len(window)-g.PostContext); i < len(window); i++ {
+		if window[i].sel {
+			if !report(i) {
+				return
+			}
+		}
+	}
+
+	if g.C && count > 0 {
+		switch {
+		case g.JSON:
+			g.printJSON(jsonCount{File: name, Count: count})
 		default:
 			fmt.Fprintf(g.Stdout, "%s: %d\n", name, count)
 		}

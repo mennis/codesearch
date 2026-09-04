@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,24 +14,46 @@ import (
 	"testing"
 )
 
-// runCgrep invokes the cgrep binary in the current package via `go run`
-// and returns stdout. A non-zero exit (cgrep returns 1 when there are no
-// matches) is reported via the returned exit code rather than as an error,
-// so callers can assert on it.
-func runCgrep(t *testing.T, args ...string) (stdout string, exitCode int) {
-	t.Helper()
-	cmd := exec.Command("go", "run", ".")
-	cmd.Args = append(cmd.Args, args...)
-	var errBuf strings.Builder
-	cmd.Stderr = &errBuf
-	out, err := cmd.Output()
+// The shape of every -json record is covered by the unit tests in the regexp
+// package, where the emitter lives.  What only an end-to-end run can check is
+// the wiring: that the flags reach Grep and that the exit status follows grep's
+// convention.
+
+var cgrepBin string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "cgrep-test")
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return string(out), ee.ExitCode()
-		}
-		t.Fatalf("go run cgrep %v failed: %v\nstderr: %s", args, err, errBuf.String())
+		panic(err)
 	}
-	return string(out), 0
+	cgrepBin = filepath.Join(dir, "cgrep")
+	out, err := exec.Command("go", "build", "-o", cgrepBin, ".").CombinedOutput()
+	if err != nil {
+		panic("building cgrep: " + err.Error() + "\n" + string(out))
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// runCgrep runs the cgrep binary and returns stdout, stderr and the exit
+// status.  A non-zero exit is a result, not an error: cgrep exits 1 when there
+// are no matches.
+func runCgrep(t *testing.T, args ...string) (stdout, stderr string, exitCode int) {
+	t.Helper()
+	cmd := exec.Command(cgrepBin, args...)
+	var out, errBuf strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("cgrep %v: %v\nstderr: %s", args, err, errBuf.String())
+		}
+		exitCode = ee.ExitCode()
+	}
+	return out.String(), errBuf.String(), exitCode
 }
 
 func writeTempFile(t *testing.T, name, content string) string {
@@ -42,104 +65,56 @@ func writeTempFile(t *testing.T, name, content string) string {
 	return path
 }
 
-func TestJSONFlagMatches(t *testing.T) {
+func TestJSONFlagIsWiredUp(t *testing.T) {
 	src := writeTempFile(t, "input.txt", "hello world\nfoo bar\nhello again\n")
 
-	out, code := runCgrep(t, "-json", "hello", src)
+	stdout, stderr, code := runCgrep(t, "-json", "hello", src)
 	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; output: %s", code, out)
+		t.Fatalf("exit = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
 	if len(lines) != 2 {
-		t.Fatalf("expected 2 NDJSON lines, got %d: %q", len(lines), out)
+		t.Fatalf("got %d NDJSON lines, want 2: %q", len(lines), stdout)
 	}
-
-	wantLines := []int{1, 3}
-	wantText := []string{"hello world", "hello again"}
-	for i, line := range lines {
-		var m struct {
-			File  string `json:"file"`
-			Line  int    `json:"line"`
-			Text  string `json:"text"`
-			Count int    `json:"count"`
-		}
-		if err := json.Unmarshal([]byte(line), &m); err != nil {
-			t.Fatalf("line %d: invalid JSON %q: %v", i, line, err)
-		}
-		if m.File != src {
-			t.Errorf("line %d: file = %q, want %q", i, m.File, src)
-		}
-		if m.Line != wantLines[i] {
-			t.Errorf("line %d: line = %d, want %d", i, m.Line, wantLines[i])
-		}
-		if m.Text != wantText[i] {
-			t.Errorf("line %d: text = %q, want %q", i, m.Text, wantText[i])
-		}
-		if m.Count != 0 {
-			t.Errorf("line %d: count = %d, want 0 (count should be omitted on match records)", i, m.Count)
-		}
+	var first struct {
+		File string `json:"file"`
+		Line int    `json:"line"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("line 0 is not valid JSON %q: %v", lines[0], err)
+	}
+	if first.File != src || first.Line != 1 || first.Text != "hello world" {
+		t.Errorf("first record = %+v, want file %q line 1 text %q", first, src, "hello world")
 	}
 }
 
-func TestJSONFlagListOnly(t *testing.T) {
-	src := writeTempFile(t, "input.txt", "alpha\nbeta\nalpha\n")
-
-	out, code := runCgrep(t, "-json", "-l", "alpha", src)
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; output: %s", code, out)
-	}
-	line := strings.TrimSpace(out)
-	var m map[string]any
-	if err := json.Unmarshal([]byte(line), &m); err != nil {
-		t.Fatalf("invalid JSON %q: %v", line, err)
-	}
-	if m["file"] != src {
-		t.Errorf("file = %v, want %q", m["file"], src)
-	}
-	// -l emits only the file field.
-	for _, k := range []string{"line", "text", "count", "before", "after"} {
-		if _, ok := m[k]; ok {
-			t.Errorf("unexpected field %q in -l output: %v", k, m)
-		}
-	}
-}
-
-func TestJSONFlagCount(t *testing.T) {
-	src := writeTempFile(t, "input.txt", "x\nfoo\nfoo\nbar\nfoo\n")
-
-	out, code := runCgrep(t, "-json", "-c", "foo", src)
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; output: %s", code, out)
-	}
-	line := strings.TrimSpace(out)
-	var m struct {
-		File  string `json:"file"`
-		Count int    `json:"count"`
-		Line  int    `json:"line"`
-		Text  string `json:"text"`
-	}
-	if err := json.Unmarshal([]byte(line), &m); err != nil {
-		t.Fatalf("invalid JSON %q: %v", line, err)
-	}
-	if m.File != src {
-		t.Errorf("file = %q, want %q", m.File, src)
-	}
-	if m.Count != 3 {
-		t.Errorf("count = %d, want 3", m.Count)
-	}
-	if m.Line != 0 || m.Text != "" {
-		t.Errorf("-c output should not include line/text, got line=%d text=%q", m.Line, m.Text)
-	}
-}
-
-func TestJSONFlagNoMatches(t *testing.T) {
+// TestExitStatus pins grep's convention, which callers script against.
+func TestExitStatus(t *testing.T) {
 	src := writeTempFile(t, "input.txt", "alpha\nbeta\n")
 
-	out, code := runCgrep(t, "-json", "zzz", src)
-	if code != 1 {
-		t.Fatalf("exit code = %d, want 1 (cgrep exits 1 on no matches); output: %s", code, out)
+	if _, _, code := runCgrep(t, "-json", "alpha", src); code != 0 {
+		t.Errorf("exit = %d on a match, want 0", code)
 	}
-	if strings.TrimSpace(out) != "" {
-		t.Errorf("expected empty stdout on no matches, got %q", out)
+	stdout, _, code := runCgrep(t, "-json", "zzz", src)
+	if code != 1 {
+		t.Errorf("exit = %d on no match, want 1", code)
+	}
+	if strings.TrimSpace(stdout) != "" {
+		t.Errorf("stdout on no match = %q, want empty", stdout)
+	}
+}
+
+// TestInvertFlagIsWiredUp: -v selected nothing before, because the flag was
+// parsed and never read.
+func TestInvertFlagIsWiredUp(t *testing.T) {
+	src := writeTempFile(t, "input.txt", "alpha\nbeta\ngamma\n")
+
+	stdout, stderr, code := runCgrep(t, "-v", "-h", "alpha", src)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+	}
+	if got, want := stdout, "beta\ngamma\n"; got != want {
+		t.Errorf("cgrep -v alpha = %q, want %q", got, want)
 	}
 }
